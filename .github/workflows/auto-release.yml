@@ -8,9 +8,6 @@ name: Auto-release on upstream stable release
 # (macos-15-intel, GitHub's only remaining x86_64 macOS image) only spins
 # up when there is something to build.
 on:
-  push:
-    branches: [master]
-    paths: ['.github/workflows/auto-release.yml']
   schedule:
     - cron: "23 */6 * * *"
   workflow_dispatch: {}
@@ -24,7 +21,6 @@ concurrency:
 
 jobs:
   discover:
-    if: github.event_name != 'push' || github.event.before == '0dbdc1b21933a60e76c572d817103fc77ddbad7b'
     name: Check latest upstream stable release
     runs-on: ubuntu-latest
     outputs:
@@ -40,9 +36,6 @@ jobs:
           set -euo pipefail
           upstream_json="$(gh api repos/NousResearch/hermes-agent/releases/latest)"
           upstream_tag="$(jq -r '.tag_name' <<<"$upstream_json")"
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$upstream_tag" != v1.1.2 ]; then
-            echo "::error::Expected stable v1.1.2"; exit 1
-          fi
           upstream_url="$(jq -r '.html_url' <<<"$upstream_json")"
           [ -n "$upstream_tag" ] && [ "$upstream_tag" != "null" ] || { echo "no upstream tag" >&2; exit 1; }
           {
