@@ -64,57 +64,34 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: NousResearch/hermes-agent
-          ref: ${{ needs.discover.outputs.upstream_tag }}
+          ref: refs/tags/${{ needs.discover.outputs.upstream_tag }}
+          persist-credentials: false
           fetch-depth: 1
 
-      # Read the toolchain from upstream instead of pinning our own: .nvmrc is
-      # the Node version upstream develops against, and engines.npm below is
-      # the range it enforces (its .npmrc sets engine-strict=true, so a miss is
-      # a hard error). A hardcoded npm pin already broke this pipeline once;
-      # deriving both means upstream can move without stopping releases.
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-
-      - name: Use an npm version upstream accepts
+      # Use the checked-out release's PM action and pins, including HERMES_PYTHON.
+      - name: Check upstream desktop workspace
         run: |
           set -euo pipefail
-          range="$(node -p "require('./package.json').engines?.npm ?? ''")"
-          current="$(npm -v)"
-          if [ -z "$range" ]; then
-            echo "upstream declares no engines.npm; keeping bundled npm $current"
-            exit 0
-          fi
-          # `npm view` lists matches in publish order, not semver order, so the
-          # newest match is not the last element - sort explicitly. Prefer the
-          # major already bundled with this Node, which is the one upstream's
-          # lockfile is maintained against.
-          target="$(npm view "npm@$range" version --json | node -e '
-            const versions = [].concat(JSON.parse(require("node:fs").readFileSync(0, "utf8")))
-            const current = process.argv[1]
-            const parts = v => v.split(".").map(Number)
-            const desc = (a, b) => parts(b)[0] - parts(a)[0] || parts(b)[1] - parts(a)[1] || parts(b)[2] - parts(a)[2]
-            const stable = versions.filter(v => !v.includes("-"))
-            if (stable.includes(current)) { process.stdout.write(current); process.exit(0) }
-            const sameMajor = stable.filter(v => parts(v)[0] === parts(current)[0])
-            const pick = (sameMajor.length ? sameMajor : stable).sort(desc)[0]
-            if (!pick) {
-              console.error("no published npm satisfies engines.npm " + JSON.stringify(process.argv[2]))
-              process.exit(1)
-            }
-            process.stdout.write(pick)
-          ' "$current" "$range")"
-          if [ "$target" = "$current" ]; then
-            echo "bundled npm $current already satisfies engines.npm \"$range\""
-          else
-            echo "installing npm@$target for engines.npm \"$range\" (bundled: $current)"
-            npm install -g "npm@$target"
-          fi
-          npm -v
+          for f in .github/actions/setup-pm/action.yml pm/lock.json pnpm-lock.yaml \
+                   pnpm-workspace.yaml package.json apps/desktop/package.json \
+                   apps/desktop/scripts/run-electron-builder.mjs; do
+            [ -s "$f" ] || { echo "::error::$UPSTREAM_TAG missing $f; review upstream build layout"; exit 1; }
+          done
 
-      - name: Install locked dependencies
-        run: npm ci
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+
+      - name: Check locked Intel toolchain and desktop entry point
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = x86_64 ] && [ "$(node -p 'process.platform + "-" + process.arch')" = darwin-x64 ] || {
+            echo "::error::Expected an Intel Mac and x64 Node"; exit 1;
+          }
+          [ -x "${HERMES_PYTHON:-}" ] || { echo "::error::Missing PM Python"; exit 1; }
+          pin="$(node -p "require('./pm/lock.json').packages.pnpm.version")"
+          [ "$(pnpm --version)" = "$pin" ] || { echo "::error::Expected pnpm $pin"; exit 1; }
+          node -e 'if (!require("./apps/desktop/package.json").scripts?.["dist:mac"]) throw Error("Missing dist:mac")'
 
       # The build below deliberately passes no --publish flag; this guard
       # fails fast (and explains why) if upstream ever stops supplying it.
@@ -124,7 +101,7 @@ jobs:
           node -e '
             const fs = require("node:fs")
             const src = fs.readFileSync("scripts/run-electron-builder.mjs", "utf8")
-            if (!/--publish[^\n]*never|never[^\n]*--publish/.test(src)) {
+            if (!/["\x27]--publish["\x27]\s*,\s*["\x27]never["\x27]/.test(src)) {
               console.error(
                 "upstream no longer pins --publish never in " +
                 "apps/desktop/scripts/run-electron-builder.mjs.\n" +
@@ -136,44 +113,20 @@ jobs:
             }
           '
 
-      # v0.21.6 added scripts/build/python.mjs which requires HERMES_PYTHON to
-      # be set to a Python 3.14 interpreter before the build can run. It is
-      # used by prepare-packaging-tools.mjs → prepare-dmgbuild.mjs to download
-      # the locked dmgbuild binary via the upstream PM system. The two-step
-      # setup_toolchain.py pattern mirrors upstream's .github/actions/setup-pm
-      # exactly: "prepare" reads the lock pins and writes HERMES_HOME to
-      # GITHUB_ENV; "install" uses that home to download uv + Python 3.14 from
-      # the PM artifact mirror, then writes HERMES_PYTHON to GITHUB_ENV for
-      # subsequent steps.
-      - name: Prepare PM Python toolchain pins
-        run: |
-          set -euo pipefail
-          python3 -S scripts/ci/setup_toolchain.py prepare \
-            --toolchain python --packages '' --home "$RUNNER_TEMP/setup-pm"
+      - name: Install locked workspace dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Install PM Python toolchain (provides HERMES_PYTHON)
-        run: |
-          set -euo pipefail
-          python3 -S scripts/ci/setup_toolchain.py install \
-            --toolchain python --packages '' --home "$RUNNER_TEMP/setup-pm"
-
-      # --x64 is intentionally omitted here. Upstream v0.21.6 added a strict
-      # productOutput() validator in scripts/build/frontend-common.mjs.
-      # When --x64 is passed explicitly, run-electron-builder.mjs constructs
-      # the native deps path as apps/desktop/build/native-deps-darwin-x64
-      # (arch-suffixed). That path is not in the validator's allowed list;
-      # only the exact path apps/desktop/build/native-deps (no suffix) is
-      # permitted. Without --x64, the script falls back to process.arch
-      # ('x64' on this macos-15-intel runner) and uses the unsuffixed path,
-      # which passes. The runner is x86_64-only so the output is still Intel.
+      # Use the verified host architecture and the default native-deps directory.
       - name: Build unsigned Intel macOS packages
         working-directory: apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           set -euo pipefail
+          # write-build-stamp.mjs prefers CI metadata, which belongs to this repo.
+          upstream_sha="$(git rev-parse HEAD)"
           for attempt in 1 2; do
-            if npm run dist:mac; then
+            if GITHUB_SHA="$upstream_sha" GITHUB_REF_NAME="$UPSTREAM_TAG" pnpm run dist:mac; then
               exit 0
             fi
             if [ "$attempt" = 2 ]; then
@@ -204,28 +157,30 @@ jobs:
           # Main executable must be x86_64 and must not contain arm64
           app_binary="$(find release -path '*/Hermes.app/Contents/MacOS/Hermes' -type f -print -quit)"
           [ -n "$app_binary" ] || { echo "Hermes executable not found" >&2; exit 1; }
-          file "$app_binary" | tee /dev/stderr | grep -q 'x86_64'
-          if file "$app_binary" | grep -q 'arm64'; then
-            echo "main binary contains arm64" >&2; exit 1
-          fi
+          desc="$(file -b "$app_binary")"; echo "$app_binary: $desc"
+          [[ "$desc" == *Mach-O* && "$desc" == *x86_64* && "$desc" != *arm64* ]] || { echo "Expected Intel-only Hermes" >&2; exit 1; }
+
+          stamp="$(dirname "$app_binary")/../Resources/install-stamp.json"
+          stamped_sha="$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).commit' "$stamp")"
+          [ "$stamped_sha" = "$(git rev-parse HEAD)" ] || { echo "::error::Wrong upstream build stamp"; exit 1; }
 
           # Every native module (node-pty etc.) must also be x86_64
           native_count=0
           while IFS= read -r -d '' f; do
-            desc="$(file "$f")"; echo "$desc"
-            grep -q 'x86_64' <<<"$desc" || { echo "$f is not x86_64" >&2; exit 1; }
-            grep -q 'arm64' <<<"$desc" && { echo "$f contains arm64" >&2; exit 1; }
-            native_count=$((native_count + 1))
+            desc="$(file -b "$f")"; echo "$f: $desc"
+            [[ "$desc" == *Mach-O* && "$desc" == *x86_64* && "$desc" != *arm64* ]] || { echo "Expected Intel-only $f" >&2; exit 1; }
+            if [[ "$f" == *.node ]]; then native_count=$((native_count + 1)); fi
           done < <(find release -type f \( -name '*.node' -o -name 'spawn-helper' \) -print0)
           (( native_count > 0 )) || { echo "no native modules found to verify" >&2; exit 1; }
 
           dmgs=(release/*-mac-x64.dmg); zips=(release/*-mac-x64.zip)
           (( ${#dmgs[@]} == 1 && ${#zips[@]} == 1 )) || { echo "expected exactly one x64 DMG and ZIP" >&2; exit 1; }
           hdiutil verify "${dmgs[0]}"
+          unzip -tq "${zips[0]}"
 
           base="Hermes-${UPSTREAM_TAG#v}-mac-x64"
-          mv "${dmgs[0]}" "release/$base.dmg"
-          mv "${zips[0]}" "release/$base.zip"
+          [ "${dmgs[0]}" = "release/$base.dmg" ] || mv "${dmgs[0]}" "release/$base.dmg"
+          [ "${zips[0]}" = "release/$base.zip" ] || mv "${zips[0]}" "release/$base.zip"
           (cd release && shasum -a 256 "$base.dmg" "$base.zip" > SHA256SUMS.txt)
 
           {
